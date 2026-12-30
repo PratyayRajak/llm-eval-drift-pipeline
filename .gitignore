@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.env
+.venv/
+local-data/
+**/delta/
+mlruns/
+mlflow-data/
+*.db
+*.db-*

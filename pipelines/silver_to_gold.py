@@ -13,26 +13,21 @@ from ragas.llms import LangchainLLMWrapper
 from ragas.embeddings import LangchainEmbeddingsWrapper
 from langchain_groq import ChatGroq
 from langchain_community.embeddings import HuggingFaceEmbeddings
-from config import PATHS, SPARK_CONFIG, GROQ_API_KEY, GROQ_MODEL, MLFLOW_TRACKING_URI
+from config import EXPERIMENT, PATHS, SPARK_CONFIG, GROQ_API_KEY, GROQ_MODEL, MLFLOW_TRACKING_URI
 
 mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
 
 def get_spark():
-    os.environ["HADOOP_HOME"]           = "C:\\hadoop"
-    os.environ["JAVA_HOME"]             = "C:\\Program Files\\Eclipse Adoptium\\jdk-17.0.18.8-hotspot"
-    os.environ["PYSPARK_PYTHON"]        = "C:\\Users\\ASUS\\AppData\\Local\\Programs\\Python\\Python311\\python.exe"
-    os.environ["PYSPARK_DRIVER_PYTHON"] = "C:\\Users\\ASUS\\AppData\\Local\\Programs\\Python\\Python311\\python.exe"
-    os.environ["PATH"]                  = "C:\\hadoop\\bin;" + os.environ.get("PATH", "")
-
     return SparkSession.builder \
         .appName("SilverToGold") \
         .config("spark.jars.packages",             SPARK_CONFIG["jars_packages"]) \
         .config("spark.sql.extensions",            SPARK_CONFIG["extensions"]) \
         .config("spark.sql.catalog.spark_catalog", SPARK_CONFIG["catalog"]) \
-        .config("spark.hadoop.hadoop.home.dir",    "C:\\hadoop") \
         .getOrCreate()
 
 def get_ragas_llm():
+    if not GROQ_MODEL or not GROQ_API_KEY:
+        raise ValueError("Set GROQ_MODEL and GROQ_API_KEY before external evaluation")
     return LangchainLLMWrapper(ChatGroq(
         model=GROQ_MODEL,
         api_key=GROQ_API_KEY
@@ -48,11 +43,12 @@ def get_ragas_embeddings():
 def run_eval_batch(spark, silver_path, gold_path):
     silver_df = spark.read.format("delta").load(silver_path)
 
-    try:
+    from delta.tables import DeltaTable
+    if DeltaTable.isDeltaTable(spark, gold_path):
         gold_df       = spark.read.format("delta").load(gold_path)
         evaluated_ids = gold_df.select("ingestion_id")
         pending       = silver_df.join(evaluated_ids, "ingestion_id", "left_anti")
-    except Exception:
+    else:
         pending = silver_df
 
     rows = pending.toPandas()
@@ -74,6 +70,7 @@ def run_eval_batch(spark, silver_path, gold_path):
     ragas_llm = get_ragas_llm()
     ragas_emb = get_ragas_embeddings()
 
+    mlflow.set_experiment(EXPERIMENT)
     with mlflow.start_run(run_name=f"ragas_eval_{batch_id}"):
         result = evaluate(
             ragas_data,
@@ -83,6 +80,10 @@ def run_eval_batch(spark, silver_path, gold_path):
         )
 
         scores = result.to_pandas()
+
+        metrics = ["faithfulness", "answer_relevancy", "context_precision", "context_recall"]
+        if len(scores) != len(rows) or not all(scores[m].between(0, 1).fillna(False).all() for m in metrics):
+            raise ValueError("Incomplete Ragas scores. Batch excluded from drift history.")
 
         mlflow.log_metrics({
             "mean_faithfulness":      float(scores["faithfulness"].mean()),

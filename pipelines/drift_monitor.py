@@ -1,81 +1,59 @@
-# pipelines/drift_monitor.py
-import sys, os
-sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
-
-import requests
-import mlflow
-from mlflow.tracking import MlflowClient
-from config import THRESHOLDS, WEBHOOK_URL, MLFLOW_TRACKING_URI
-mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
-
-WEBHOOK_URL = "your-slack-webhook-url-here"  # paste Slack webhook or leave empty for now
+"""Score diagnostics without network or Spark imports at module load."""
+from math import isfinite
+from statistics import mean
 
 
-def check_drift_and_alert(webhook_url: str = WEBHOOK_URL):
-    client     = MlflowClient()
+def check_thresholds(values, min_threshold):
+    return bool(values) and mean(values) < min_threshold
 
-    # Get all experiments and find the right one
-    experiments = client.search_experiments()
-    if not experiments:
-        print("No MLflow experiments found. Run silver_to_gold.py first.")
-        return
 
-    # Use the first experiment (Default) if llm_eval_pipeline not found
-    experiment = next(
-        (e for e in experiments if e.name == "llm_eval_pipeline"),
-        experiments[0]  # fallback to Default
-    )
+def check_downward_trend(values, window=3):
+    """Values are ordered oldest first."""
+    if window < 2:
+        raise ValueError("window must be at least two")
+    tail = values[-window:]
+    return len(tail) == window and all(a > b for a, b in zip(tail, tail[1:]))
 
-    print(f"Checking experiment: {experiment.name}")
 
-    runs = client.search_runs(
-        experiment_ids=[experiment.experiment_id],
-        order_by=["start_time DESC"],
-        max_results=10
-    )
-
-    if len(runs) < 1:
-        print("No runs found yet.")
-        return
-
-    if len(runs) < 2:
-        print("Only 1 run found — need at least 2 to detect drift.")
-        print("Current scores:")
-        for k, v in runs[0].data.metrics.items():
-            print(f"  {k}: {v:.3f}")
-        return
-
-    latest       = runs[0].data.metrics
-    previous_avg = {
-        k: sum(r.data.metrics.get(k, 0) for r in runs[1:6]) / min(5, len(runs) - 1)
-        for k in THRESHOLDS
-    }
-
+def diagnose(latest, previous, thresholds, max_drop=0.05):
+    """Compare to up to five prior runs supplied newest first."""
     alerts = []
-    print("\nDrift check results:")
-    for metric, threshold in THRESHOLDS.items():
-        current  = latest.get(metric, 1.0)
-        baseline = previous_avg.get(metric, 1.0)
-        drop     = baseline - current
+    for metric, floor in thresholds.items():
+        value = latest.get(metric)
+        if value is None or not isfinite(value) or not 0 <= value <= 1:
+            alerts.append(f"{metric}: missing or invalid current score")
+            continue
+        baseline = [run[metric] for run in previous[:5]
+                    if run.get(metric) is not None and isfinite(run[metric]) and 0 <= run[metric] <= 1]
+        if value < floor:
+            alerts.append(f"{metric}: {value:.3f} below {floor:.3f}")
+        if baseline and mean(baseline) - value > max_drop + 1e-12:
+            alerts.append(f"{metric}: {value:.3f} vs {mean(baseline):.3f} over {len(baseline)} prior runs")
+    return alerts
 
-        print(f"  {metric}: {current:.3f} (threshold: {threshold}, baseline: {baseline:.3f})")
 
-        if current < threshold:
-            alerts.append(f"🚨 {metric} = {current:.3f} — BELOW threshold {threshold}")
-        elif drop > 0.05:
-            alerts.append(f"⚠️ {metric} dropped {drop:.3f} vs 5-run avg ({baseline:.3f} → {current:.3f})")
+def check_drift_and_alert(webhook_url=None):
+    from mlflow.tracking import MlflowClient
+    from config import EXPERIMENT, MLFLOW_TRACKING_URI, THRESHOLDS, WEBHOOK_URL
 
-    if alerts:
-        print("\nALERTS TRIGGERED:")
-        for a in alerts:
-            print(f"  {a}")
-        if webhook_url and webhook_url != "your-slack-webhook-url-here":
-            requests.post(webhook_url, json={
-                "text": "LLM Pipeline Drift Alert\n" + "\n".join(alerts)
-            })
-            print("Webhook alert sent.")
-    else:
-        print("\nNo drift detected. All metrics within thresholds.")
+    client = MlflowClient(tracking_uri=MLFLOW_TRACKING_URI)
+    experiment = client.get_experiment_by_name(EXPERIMENT)
+    if experiment is None:
+        print(f"No experiment named {EXPERIMENT}")
+        return []
+    runs = client.search_runs(experiment_ids=[experiment.experiment_id],
+                              filter_string="attributes.status = 'FINISHED'",
+                              order_by=["start_time DESC"], max_results=6)
+    if not runs:
+        print("No completed runs")
+        return []
+    alerts = diagnose(runs[0].data.metrics, [r.data.metrics for r in runs[1:]], THRESHOLDS)
+    print("\n".join(alerts) if alerts else "No configured threshold or available drift check triggered.")
+    destination = WEBHOOK_URL if webhook_url is None else webhook_url
+    if alerts and destination:
+        import requests
+        requests.post(destination, json={"text": "\n".join(alerts)}, timeout=10).raise_for_status()
+    return alerts
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 from fastapi import FastAPI
 from pydantic import BaseModel
 from pyspark.sql import SparkSession
-from pyspark.sql.types import *
+from config import PATHS
 import uuid, datetime
 
 app = FastAPI()
@@ -21,7 +21,7 @@ def get_spark():
         spark.sparkContext.setLogLevel("ERROR")
     return spark
 
-BRONZE_PATH = "delta/bronze/llm_completions"
+BRONZE_PATH = PATHS["bronze"]
 
 class CompletionLog(BaseModel):
     model_name: str
